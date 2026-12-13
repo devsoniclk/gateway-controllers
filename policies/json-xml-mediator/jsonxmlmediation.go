@@ -18,10 +18,12 @@
 package jsonxmlmediation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -341,9 +343,16 @@ func isValidNCNameChar(r rune) bool {
 
 func (p *JSONXMLMediationPolicy) convertXMLToJSON(xmlData []byte) ([]byte, error) {
 	var node XMLNode
-	err := xml.Unmarshal(xmlData, &node)
-	if err != nil {
+	decoder := xml.NewDecoder(bytes.NewReader(xmlData))
+	if err := decoder.Decode(&node); err != nil {
 		return nil, fmt.Errorf("failed to parse XML: %w", err)
+	}
+	// xml.Decoder stops at the end of the first element, so a document carrying a second
+	// root element would otherwise be converted from the first one alone and the rest
+	// silently dropped. Only comments, processing instructions and XML whitespace may
+	// follow the root.
+	if err := expectEndOfDocument(decoder, xmlData); err != nil {
+		return nil, err
 	}
 
 	jsonData, err := p.nodeToMap(node)
@@ -359,6 +368,65 @@ func (p *JSONXMLMediationPolicy) convertXMLToJSON(xmlData []byte) ([]byte, error
 	}
 
 	return result, nil
+}
+
+// expectEndOfDocument checks what follows the root element. XML 1.0 defines a document as
+// `document ::= prolog element Misc*` with `Misc ::= Comment | ProcInst | S`, so after the
+// root only comments, processing instructions and XML whitespace are allowed. Anything else
+// means the input is not one document: a second root element, a stray text run, a DOCTYPE, a
+// CDATA section, or a rune that only looks like whitespace, such as U+00A0.
+//
+// It reads tokens rather than bytes so the decoder keeps validating comments and processing
+// instructions, and it checks the raw source span of character data: both CDATA
+// sections and character references can decode to whitespace without matching XML S.
+func expectEndOfDocument(decoder *xml.Decoder, xmlData []byte) error {
+	for {
+		start := decoder.InputOffset()
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to parse XML: %w", err)
+		}
+		end := decoder.InputOffset()
+
+		switch t := token.(type) {
+		case xml.CharData:
+			if !isXMLWhitespaceRun(xmlData[start:end]) {
+				return fmt.Errorf("failed to parse XML: unexpected content after the root element")
+			}
+		case xml.Comment:
+			// The decoder rejects a comment carrying "--", so there is nothing to check here.
+		case xml.ProcInst:
+			// A processing instruction may not claim the reserved target "xml"; the decoder
+			// allows it anywhere, so the check belongs here.
+			if strings.EqualFold(string(t.Target), "xml") {
+				return fmt.Errorf("failed to parse XML: unexpected processing instruction after the root element")
+			}
+		default:
+			return fmt.Errorf("failed to parse XML: unexpected content after the root element")
+		}
+	}
+}
+
+// isXMLWhitespaceRun reports whether b is only XML whitespace, which is the four characters
+// XML 1.0 defines as S: space, tab, carriage return and line feed. It is deliberately not
+// unicode.IsSpace, which also accepts runes XML does not treat as whitespace.
+func isXMLWhitespaceRun(b []byte) bool {
+	for _, c := range b {
+		if !isXMLWhitespace(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// isXMLWhitespace reports whether b is one of the four characters XML 1.0 defines as S:
+// space, tab, carriage return and line feed. It is deliberately not unicode.IsSpace, which
+// also accepts runes XML does not treat as whitespace.
+func isXMLWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 func (p *JSONXMLMediationPolicy) nodeToMap(node XMLNode) (interface{}, error) {
