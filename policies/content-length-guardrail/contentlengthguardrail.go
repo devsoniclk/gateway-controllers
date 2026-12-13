@@ -58,8 +58,12 @@ const (
 	sseDataPrefix               = "data: "
 	sseDone                     = "[DONE]"
 	sseEventPrefix              = "event:"
+	sseDataField                = "data"
+	sseEventField               = "event"
 	metaKeyResponseRunningBytes = "contentlengthguardrail:response_bytes"
 	metaKeyAccJsonBody          = "contentlengthguardrail:json_body"
+	metaKeySSEState             = "contentlengthguardrail:sse_state"
+	metaKeyResponseValidated    = "contentlengthguardrail:response_validated"
 	DefaultStreamingJsonPath    = "$.choices[0].delta.content"
 )
 
@@ -119,7 +123,6 @@ func GetPolicy(
 
 	return p, nil
 }
-
 
 func (p *ContentLengthGuardrailPolicy) Mode() policy.ProcessingMode {
 	return policy.ProcessingMode{
@@ -489,7 +492,7 @@ func (p *ContentLengthGuardrailPolicy) NeedsMoreResponseData(accumulated []byte)
 		return false
 	}
 	// Stream is complete — flush for final validation.
-	if strings.Contains(s, sseDataPrefix+sseDone) {
+	if hasSSEDoneEvent(s) {
 		return false
 	}
 	byteCount := len([]byte(extractSSEDeltaContent(s, p.responseParams.StreamingJsonPath)))
@@ -509,7 +512,7 @@ func (p *ContentLengthGuardrailPolicy) OnResponseBodyChunk(ctx context.Context, 
 	if !p.hasResponseParams || !p.responseParams.Enabled {
 		return policy.ForwardResponseChunk{}
 	}
-	if chunk == nil || len(chunk.Chunk) == 0 {
+	if chunk == nil || (len(chunk.Chunk) == 0 && !chunk.EndOfStream) {
 		return policy.ForwardResponseChunk{}
 	}
 
@@ -518,12 +521,21 @@ func (p *ContentLengthGuardrailPolicy) OnResponseBodyChunk(ctx context.Context, 
 	}
 
 	chunkStr := string(chunk.Chunk)
+	state, _ := respCtx.Metadata[metaKeySSEState].(*sseEventParser)
+	if state == nil {
+		prev, _ := respCtx.Metadata[metaKeyAccJsonBody].(string)
+		chunkStr = prev + chunkStr
+		if isSSEChunk(chunkStr) || responseIsSSE(respCtx.ResponseHeaders) {
+			state = &sseEventParser{atStart: true}
+			respCtx.Metadata[metaKeySSEState] = state
+			delete(respCtx.Metadata, metaKeyAccJsonBody)
+		}
+	}
 
-	if !isSSEChunk(chunkStr) {
+	if state == nil {
 		// Plain JSON via chunked transfer (e.g. OpenAI stream:false with Transfer-Encoding: chunked).
 		// Accumulate all chunks and validate the complete body at end of stream.
-		prev, _ := respCtx.Metadata[metaKeyAccJsonBody].(string)
-		full := prev + chunkStr
+		full := chunkStr
 		respCtx.Metadata[metaKeyAccJsonBody] = full
 		if !chunk.EndOfStream {
 			return policy.ForwardResponseChunk{}
@@ -551,11 +563,19 @@ func (p *ContentLengthGuardrailPolicy) OnResponseBodyChunk(ctx context.Context, 
 			prev = n
 		}
 	}
-	chunkContent := extractSSEDeltaContent(chunkStr, rp.StreamingJsonPath)
-	running := prev + len([]byte(chunkContent))
+	running := prev
+	sentinel := false
+	state.feed(chunkStr, func(data string) bool {
+		if data == sseDone {
+			sentinel = true
+			return false
+		}
+		running += len(sseDeltaContent(data, rp.StreamingJsonPath))
+		return true
+	})
 	respCtx.Metadata[metaKeyResponseRunningBytes] = running
 
-	isDone := chunk.EndOfStream
+	isDone := chunk.EndOfStream || sentinel
 
 	// Max violation: terminate early in normal mode at any point.
 	// Invert mode is excluded — it requires the full length at [DONE] to decide.
@@ -573,8 +593,15 @@ func (p *ContentLengthGuardrailPolicy) OnResponseBodyChunk(ctx context.Context, 
 		}
 	}
 
-	// At end of stream: perform the complete min/max/invert validation.
+	// At end of stream: perform the complete min/max/invert validation, once. A stream that
+	// ends with a [DONE] event may still deliver a final chunk carrying EndOfStream, and
+	// validating twice would append the guardrail event twice.
 	if isDone {
+		if validated, _ := respCtx.Metadata[metaKeyResponseValidated].(bool); validated {
+			return policy.ForwardResponseChunk{}
+		}
+		respCtx.Metadata[metaKeyResponseValidated] = true
+
 		inRange := running >= rp.Min && (rp.Max == 0 || running <= rp.Max)
 		passed := inRange
 		if rp.Invert {
@@ -603,14 +630,85 @@ func (p *ContentLengthGuardrailPolicy) OnResponseBodyChunk(ctx context.Context, 
 	return policy.ForwardResponseChunk{}
 }
 
-// isSSEChunk reports whether s looks like SSE data (has at least one "data: " or "event:" line).
+// sseEventParser retains only pending data for the current event across body chunks.
+// WHATWG's event-stream algorithm handles CR, LF and CRLF as line endings, joins
+// data fields with LF, and dispatches only on an empty line. Transport EOF does not
+// dispatch an incomplete event.
+type sseEventParser struct {
+	line    []byte
+	data    []string
+	skipLF  bool
+	atStart bool
+}
+
+func (p *sseEventParser) feed(chunk string, dispatch func(string) bool) {
+	for i := 0; i < len(chunk); i++ {
+		c := chunk[i]
+		if p.skipLF {
+			p.skipLF = false
+			if c == '\n' {
+				continue
+			}
+		}
+		if c != '\r' && c != '\n' {
+			p.line = append(p.line, c)
+			continue
+		}
+		p.skipLF = c == '\r'
+		line := string(p.line)
+		p.line = p.line[:0]
+		if p.atStart {
+			p.atStart = false
+			line = strings.TrimPrefix(line, "\uFEFF")
+		}
+		if line == "" {
+			if len(p.data) != 0 {
+				data := strings.Join(p.data, "\n")
+				p.data = nil
+				if !dispatch(data) {
+					return
+				}
+			}
+		} else if field, value := splitSSEField(line); field == sseDataField {
+			p.data = append(p.data, value)
+		}
+	}
+}
+
+func hasSSEDoneEvent(s string) bool {
+	p := sseEventParser{atStart: true}
+	done := false
+	p.feed(s, func(data string) bool { done = data == sseDone; return !done })
+	return done
+}
+
 func isSSEChunk(s string) bool {
-	for _, line := range strings.SplitN(s, "\n", 5) {
-		if strings.HasPrefix(line, sseDataPrefix) || strings.HasPrefix(line, sseEventPrefix) {
+	s = strings.TrimPrefix(s, "\uFEFF")
+	for _, line := range strings.FieldsFunc(s, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		field, _ := splitSSEField(line)
+		if field == sseDataField || field == sseEventField {
 			return true
 		}
 	}
 	return false
+}
+
+func responseIsSSE(headers *policy.Headers) bool {
+	if headers == nil {
+		return false
+	}
+	for _, contentType := range headers.Get("content-type") {
+		mediaType, _, _ := strings.Cut(contentType, ";")
+		if strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
+			return true
+		}
+	}
+	return false
+}
+
+func splitSSEField(line string) (field, value string) {
+	field, value, _ = strings.Cut(line, ":")
+	return field, strings.TrimPrefix(value, " ")
 }
 
 func extractStringFromJSONPath(payload []byte, jsonPath string) (string, error) {
@@ -680,43 +778,36 @@ func normalizeExtractedValue(value interface{}) (string, error) {
 	}
 }
 
-// extractSSEDeltaContent extracts and concatenates content values from every
-// complete SSE data line in s using the provided streamingJsonPath.
-// Returns "" for non-SSE or empty content.
+// extractSSEDeltaContent counts only complete events, just like the streaming path.
 func extractSSEDeltaContent(s string, streamingJsonPath string) string {
 	var sb strings.Builder
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimRight(line, "\r")
-		var value string
-		if strings.HasPrefix(line, sseDataPrefix) {
-			value = strings.TrimPrefix(line, sseDataPrefix)
-		} else if strings.HasPrefix(line, sseEventPrefix) {
-			value = strings.TrimSpace(strings.TrimPrefix(line, sseEventPrefix))
-		} else {
-			continue
+	p := sseEventParser{atStart: true}
+	p.feed(s, func(data string) bool {
+		if data == sseDone {
+			return false
 		}
-		if value == sseDone || value == "" {
-			continue
-		}
-		// Try extracting from streamingJsonPath
-		if text, err := utils.ExtractStringValueFromJsonpath([]byte(value), streamingJsonPath); err == nil {
-			sb.WriteString(text)
-			continue
-		}
-		var jsonData map[string]interface{}
-		if err := json.Unmarshal([]byte(value), &jsonData); err != nil {
-			// Not JSON — use the entire value as content
-			sb.WriteString(value)
-			continue
-		}
-		val, err := utils.ExtractValueFromJsonpath(jsonData, streamingJsonPath)
-		if err != nil {
-			sb.WriteString(value)
-			continue
-		}
-		sb.WriteString(joinSSEFragments(val))
-	}
+		sb.WriteString(sseDeltaContent(data, streamingJsonPath))
+		return true
+	})
 	return sb.String()
+}
+
+func sseDeltaContent(value, streamingJsonPath string) string {
+	if value == "" {
+		return ""
+	}
+	if text, err := utils.ExtractStringValueFromJsonpath([]byte(value), streamingJsonPath); err == nil {
+		return text
+	}
+	var jsonData map[string]interface{}
+	if err := json.Unmarshal([]byte(value), &jsonData); err != nil {
+		return value
+	}
+	val, err := utils.ExtractValueFromJsonpath(jsonData, streamingJsonPath)
+	if err != nil {
+		return value
+	}
+	return joinSSEFragments(val)
 }
 
 // joinSSEFragments converts an extracted JSONPath value to a string.
