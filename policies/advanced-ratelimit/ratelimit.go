@@ -50,6 +50,11 @@ func (p *RateLimitPolicy) throttleErrorCode() string {
 
 const (
 	requestIDKey contextKey = "request_id"
+
+	// defaultMaxEntries matches memory.maxEntries' documented default. The schema cannot
+	// supply it on the code path that builds the limiter config, so the same number is
+	// repeated here.
+	defaultMaxEntries = 10000
 )
 
 // limiterEntry holds a limiter instance with its reference count.
@@ -340,6 +345,7 @@ func GetPolicy(
 		// limiter per quota. redis-local-async holds a per-replica counter + flusher
 		// goroutine, so it MUST be a shared singleton (cached) and Close()d on reload.
 		cleanupInterval := getDurationParam(params, "memory.cleanupInterval", 5*time.Minute)
+		maxEntries := getIntParam(params, "memory.maxEntries", defaultMaxEntries)
 		baseCacheKey = getBaseCacheKey(routeName, apiName, algorithm, backend, params, redisTLSFingerprint)
 
 		// Compute desired quota keys before acquiring lock
@@ -362,6 +368,11 @@ func GetPolicy(
 				}
 			}
 			quotaCacheKey := getQuotaCacheKey(baseCacheKey, apiName, q, i)
+			if backend == "memory" {
+				// Include the cap for both route- and API-scoped quotas. Keep
+				// reconcileKey stable so the reload releases the old limiter.
+				quotaCacheKey += fmt.Sprintf(":maxEntries=%d", maxEntries)
+			}
 			quotaInfos[i] = quotaInfo{index: i, cacheKey: quotaCacheKey, limiterLimits: limiterLimits}
 			desiredQuotaKeys[quotaCacheKey] = struct{}{}
 		}
@@ -404,6 +415,7 @@ func GetPolicy(
 					Limits:          info.limiterLimits,
 					Backend:         backend,
 					CleanupInterval: cleanupInterval,
+					MaxEntries:      maxEntries,
 				}
 				// redis-local-async needs the Redis client + key prefix for its async
 				// flush, plus the local tuning (sync interval, fail-open) passed through

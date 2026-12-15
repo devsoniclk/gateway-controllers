@@ -86,13 +86,13 @@ func NewLimiter(config limiter.Config) (limiter.Limiter, error) {
 	// Memory backend
 	if len(policies) == 1 {
 		// Single limiter
-		return NewMemoryLimiter(policies[0], config.CleanupInterval), nil
+		return NewMemoryLimiter(policies[0], config.CleanupInterval).WithMaxEntries(config.MaxEntries), nil
 	}
 
 	// Multi-limiter for memory
 	limiters := make([]limiter.Limiter, len(policies))
 	for i, policy := range policies {
-		limiters[i] = NewMemoryLimiter(policy, config.CleanupInterval)
+		limiters[i] = NewMemoryLimiter(policy, config.CleanupInterval).WithMaxEntries(config.MaxEntries)
 	}
 	return NewMultiLimiter(limiters...), nil
 }

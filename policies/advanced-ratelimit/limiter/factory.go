@@ -32,6 +32,8 @@ type Config struct {
 	RedisClient     redis.UniversalClient
 	KeyPrefix       string
 	CleanupInterval time.Duration
+	// MaxEntries caps how many keys an in-memory limiter keeps. Zero means no cap.
+	MaxEntries      int
 	AlgorithmConfig map[string]interface{}
 }
 

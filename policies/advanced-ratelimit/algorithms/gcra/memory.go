@@ -21,6 +21,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -35,13 +36,16 @@ type tatEntry struct {
 
 // MemoryLimiter implements GCRA rate limiting with in-memory storage
 type MemoryLimiter struct {
-	data      map[string]*tatEntry
-	policy    *Policy
-	mu        sync.RWMutex
-	clock     limiter.Clock
-	cleanup   *time.Ticker
-	done      chan struct{}
-	closeOnce sync.Once
+	data       map[string]*tatEntry
+	insertedAt map[string]uint64 // key -> insertion sequence number, written once
+	insertSeq  uint64
+	policy     *Policy
+	maxEntries int
+	mu         sync.RWMutex
+	clock      limiter.Clock
+	cleanup    *time.Ticker
+	done       chan struct{}
+	closeOnce  sync.Once
 }
 
 // NewMemoryLimiter creates a new in-memory GCRA rate limiter
@@ -49,10 +53,11 @@ type MemoryLimiter struct {
 // cleanupInterval: How often expired entries are removed (0 to disable, recommended: 1 minute)
 func NewMemoryLimiter(policy *Policy, cleanupInterval time.Duration) *MemoryLimiter {
 	m := &MemoryLimiter{
-		data:   make(map[string]*tatEntry),
-		policy: policy,
-		clock:  &limiter.SystemClock{},
-		done:   make(chan struct{}),
+		data:       make(map[string]*tatEntry),
+		insertedAt: make(map[string]uint64),
+		policy:     policy,
+		clock:      &limiter.SystemClock{},
+		done:       make(chan struct{}),
 	}
 
 	// Start cleanup goroutine if cleanup interval is specified
@@ -70,6 +75,59 @@ func (m *MemoryLimiter) WithClock(clock limiter.Clock) *MemoryLimiter {
 	defer m.mu.Unlock()
 	m.clock = clock
 	return m
+}
+
+// WithMaxEntries caps how many keys the limiter keeps in memory. Zero leaves it uncapped.
+func (m *MemoryLimiter) WithMaxEntries(n int) *MemoryLimiter {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxEntries = n
+	return m
+}
+
+// put records an entry. The sequence number is stamped only when the key is new: an update to
+// an existing entry adds no entry, so it evicts nothing and keeps its place in the order. The
+// caller holds m.mu.
+func (m *MemoryLimiter) put(key string, entry *tatEntry) {
+	if _, exists := m.data[key]; !exists {
+		m.evictLocked()
+		m.insertSeq++
+		m.insertedAt[key] = m.insertSeq
+	}
+	m.data[key] = entry
+}
+
+// evictLocked makes room for one more entry when the store has reached its cap. The oldest
+// entries go first, which is what the policy documentation promises ("old entries are evicted
+// when this limit is reached"); oldest is insertion order, so the sequence number is written
+// once when a key is first stored and never touched again. Entries are dropped to 90% of the
+// cap rather than one at a time, so the sort is paid once per tenth of the cap. The caller
+// holds m.mu.
+func (m *MemoryLimiter) evictLocked() {
+	if m.maxEntries <= 0 || len(m.data) < m.maxEntries {
+		return
+	}
+
+	// Drop to 90% of the cap, but always leave room for the entry being added: below ten the
+	// tenth is zero, and the store would otherwise grow past the cap by one.
+	target := m.maxEntries - m.maxEntries/10
+	if target > m.maxEntries-1 {
+		target = m.maxEntries - 1
+	}
+
+	keys := make([]string, 0, len(m.data))
+	for key := range m.data {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool { return m.insertedAt[keys[i]] < m.insertedAt[keys[j]] })
+
+	for _, key := range keys {
+		if len(m.data) <= target {
+			break
+		}
+		delete(m.data, key)
+		delete(m.insertedAt, key)
+	}
 }
 
 // Allow checks if a single request is allowed for the given key
@@ -177,10 +235,10 @@ func (m *MemoryLimiter) AllowN(ctx context.Context, key string, n int64) (*limit
 	// Store new TAT with expiration (skip for peek operations where n=0)
 	if n > 0 {
 		expiration := m.policy.Duration + burstAllowance
-		m.data[key] = &tatEntry{
+		m.put(key, &tatEntry{
 			tat:        newTAT,
 			expiration: now.Add(expiration),
-		}
+		})
 	}
 
 	// GCRA Algorithm Step 6: Calculate remaining requests
@@ -252,10 +310,10 @@ func (m *MemoryLimiter) ConsumeOrClampN(ctx context.Context, key string, n int64
 	newTAT := tat.Add(emissionInterval * time.Duration(consumed))
 	if consumed > 0 {
 		expiration := m.policy.Duration + burstAllowance
-		m.data[key] = &tatEntry{
+		m.put(key, &tatEntry{
 			tat:        newTAT,
 			expiration: now.Add(expiration),
-		}
+		})
 	}
 
 	remainingAfter := m.calculateRemaining(newTAT, now, emissionInterval, burstAllowance)
@@ -337,10 +395,10 @@ func (m *MemoryLimiter) ConsumeN(ctx context.Context, key string, n int64) (*lim
 		if debt := newTAT.Sub(now); debt > baseExpiration {
 			expiration = debt
 		}
-		m.data[key] = &tatEntry{
+		m.put(key, &tatEntry{
 			tat:        newTAT,
 			expiration: now.Add(expiration),
-		}
+		})
 	}
 
 	// Calculate remaining capacity before and after consuming
@@ -455,6 +513,7 @@ func (m *MemoryLimiter) removeExpired() {
 	for key, entry := range m.data {
 		if now.After(entry.expiration) {
 			delete(m.data, key)
+			delete(m.insertedAt, key)
 		}
 	}
 }
